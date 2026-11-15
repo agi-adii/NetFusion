@@ -36,10 +36,10 @@ Anyone on **Windows 10 or Windows 11 (64-bit)** can download and run **NetFusion
   4. **Failover Mode** (`Failover`) — Uses your designated primary link and switches instantaneously on disconnect or >25% packet loss.
   5. **Download Acceleration** (`Custom`) — Splits supported downloads across multiple connections with customizable per-interface traffic weights.
 - **Encrypted Multipath Bonding Tunnel (`crates/netfusion-protocol` + `crates/bonding-server`)**:
+  - **Built-In In-Process Bonding Server (`127.0.0.1:9443`)**: Automatically starts an embedded local multipath bonding server inside `NetFusion.exe` out of the box (with zero external setup required), while also supporting remote Linux/Windows VPS bonding servers (`netfusion-bonding-server`).
   - Ephemeral **X25519 ECDH** + **HKDF-SHA256** + mutual **HMAC-SHA256** challenge (PSK never transmitted over wire; encrypted at rest in SQLite via ChaCha20-Poly1305) + **ChaCha20-Poly1305 AEAD** frame encryption.
   - Stripes logical TCP streams (`32 KiB` `StreamChunk`s) across all active physical NIC subflows and reassembles out-of-order chunks via a deterministic sliding-window `StreamReassembler` (`BTreeMap<u64, Vec<u8>>`).
   - Automatic subflow failover retransmission when any network disconnects mid-transfer.
-  - Clear UI distinction when the Bonding Server is offline (**Direct Multi-Path Mode**).
 
 ### 2. Advanced Multi-Connection Download Manager
 - Parallel byte-range (`206 Partial Content`) segmented downloads distributed across bonded interfaces.
