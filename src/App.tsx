@@ -280,6 +280,7 @@ export const App: React.FC = () => {
               onPause={(id) => api.pauseDownload(id)}
               onResume={(id) => api.resumeDownload(id)}
               onRetry={(id) => api.retryDownload(id)}
+              onUpdateUrl={(id, newUrl) => api.updateDownloadUrl(id, newUrl, true)}
               onCancel={(id, del) => api.cancelDownload(id, del)}
               onUpdatePriority={(id, p: DownloadPriority) =>
                 api.updateDownloadPriority(id, p)

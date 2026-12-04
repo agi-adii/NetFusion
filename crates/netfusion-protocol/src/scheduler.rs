@@ -111,14 +111,48 @@ pub fn compute_subflow_weights(
     }
 
     let sum: f64 = raw.values().sum();
+    let mut normalized: HashMap<u32, f64> = HashMap::new();
+    for s in &alive {
+        let pct = if sum > 0.0 {
+            (raw.get(&s.subflow_id).copied().unwrap_or(0.0) / sum) * 100.0
+        } else {
+            100.0 / (alive.len() as f64)
+        };
+        normalized.insert(s.subflow_id, pct);
+    }
+
+    // Guarantee every alive interface (e.g. Wi-Fi alongside faster Ethernet/USB Tethering) receives
+    // at least an active minimum share in Smart / MaxSpeed / Balanced modes so no link sits idle at 0%!
+    if alive.len() > 1
+        && matches!(
+            policy,
+            BondingPolicy::Smart | BondingPolicy::MaxSpeed | BondingPolicy::Balanced
+        )
+    {
+        let min_share = (30.0 / alive.len() as f64).min(15.0);
+        let mut adjusted = false;
+        for s in &alive {
+            if let Some(v) = normalized.get_mut(&s.subflow_id) {
+                if *v < min_share && s.loss_pct < 75.0 {
+                    *v = min_share;
+                    adjusted = true;
+                }
+            }
+        }
+        if adjusted {
+            let new_sum: f64 = normalized.values().sum();
+            if new_sum > 0.0 {
+                for v in normalized.values_mut() {
+                    *v = (*v / new_sum) * 100.0;
+                }
+            }
+        }
+    }
+
     subflows
         .iter()
         .map(|s| {
-            let pct = if sum > 0.0 {
-                (raw.get(&s.subflow_id).copied().unwrap_or(0.0) / sum) * 100.0
-            } else {
-                0.0
-            };
+            let pct = normalized.get(&s.subflow_id).copied().unwrap_or(0.0);
             (s.subflow_id, pct)
         })
         .collect()

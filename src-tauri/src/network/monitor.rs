@@ -243,7 +243,7 @@ impl NetworkMonitor {
                 peak_download_bps: 0,
                 peak_upload_bps: 0,
                 ewma_download_bps: 0,
-                rtt_history: VecDeque::with_capacity(12),
+                rtt_history: VecDeque::with_capacity(20),
                 last_status: None,
                 socks_bridge: None,
                 last_wifi_profile: None,
@@ -291,7 +291,7 @@ impl NetworkMonitor {
             }
 
             if let Some(probed) = rtt_updates.get(&raw.id) {
-                if tracker.rtt_history.len() >= 10 {
+                if tracker.rtt_history.len() >= 20 {
                     tracker.rtt_history.pop_front();
                 }
                 tracker.rtt_history.push_back(*probed);
@@ -364,11 +364,7 @@ impl NetworkMonitor {
                 InterfaceStatus::Disconnected
             } else if !enabled {
                 InterfaceStatus::Disabled
-            } else if total_probes >= 4
-                && (packet_loss_pct >= 50.0
-                    || jitter_ms.unwrap_or(0.0) > 180.0
-                    || stability_score < 42.0)
-            {
+            } else if total_probes >= 6 && packet_loss_pct >= 65.0 {
                 InterfaceStatus::Unstable
             } else {
                 InterfaceStatus::Connected

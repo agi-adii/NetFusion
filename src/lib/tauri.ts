@@ -54,6 +54,8 @@ export const api = {
   cancelDownload: (downloadId: string, deleteFiles: boolean) =>
     invoke<void>("cancel_download", { downloadId, deleteFiles }),
   retryDownload: (downloadId: string) => invoke<void>("retry_download", { downloadId }),
+  updateDownloadUrl: (downloadId: string, newUrl: string, resumeNow: boolean = true) =>
+    invoke<DownloadItem>("update_download_url", { downloadId, newUrl, resumeNow }),
   updateDownloadPriority: (downloadId: string, priority: DownloadPriority) =>
     invoke<void>("update_download_priority", { downloadId, priority }),
   updateDownloadSpeedLimit: (downloadId: string, speedLimitBps: number | null) =>

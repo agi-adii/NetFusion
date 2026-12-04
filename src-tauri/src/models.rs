@@ -228,6 +228,8 @@ pub struct ActivePathContribution {
 pub struct DownloadItem {
     pub id: String,
     pub url: String,
+    #[serde(default)]
+    pub mirror_urls: Vec<String>,
     pub file_name: String,
     pub save_dir: String,
     pub target_path: String,

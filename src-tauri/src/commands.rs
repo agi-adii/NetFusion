@@ -232,6 +232,19 @@ pub async fn retry_download(
 }
 
 #[tauri::command]
+pub async fn update_download_url(
+    state: State<'_, AppState>,
+    download_id: String,
+    new_url: String,
+    resume_now: bool,
+) -> Result<DownloadItem, String> {
+    state
+        .downloader
+        .update_download_url(&download_id, &new_url, resume_now)
+        .await
+}
+
+#[tauri::command]
 pub async fn cancel_download(
     state: State<'_, AppState>,
     download_id: String,

@@ -249,6 +249,7 @@ pub fn run() {
             commands::pause_download,
             commands::resume_download,
             commands::retry_download,
+            commands::update_download_url,
             commands::cancel_download,
             commands::update_download_priority,
             commands::update_download_speed_limit,

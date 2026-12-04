@@ -14,6 +14,8 @@ import {
   Clock,
   Layers,
   Gauge,
+  Link2,
+  Check,
 } from "lucide-react";
 import clsx from "clsx";
 import {
@@ -33,6 +35,7 @@ interface DownloadsPageProps {
   onPause: (id: string) => void;
   onResume: (id: string) => void;
   onRetry: (id: string) => void;
+  onUpdateUrl: (id: string, newUrl: string) => Promise<unknown>;
   onCancel: (id: string, deleteFiles: boolean) => void;
   onUpdatePriority: (id: string, priority: DownloadPriority) => void;
   onUpdateSpeedLimit: (id: string, speedLimitBps: number | null) => void;
@@ -51,6 +54,7 @@ export const DownloadsPage: React.FC<DownloadsPageProps> = ({
   onPause,
   onResume,
   onRetry,
+  onUpdateUrl,
   onCancel,
   onUpdatePriority,
   onUpdateSpeedLimit,
@@ -63,6 +67,10 @@ export const DownloadsPage: React.FC<DownloadsPageProps> = ({
   const [tab, setTab] = useState<FilterTab>("all");
   const [query, setQuery] = useState("");
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [editingUrlId, setEditingUrlId] = useState<string | null>(null);
+  const [newUrlInput, setNewUrlInput] = useState("");
+  const [urlError, setUrlError] = useState<string | null>(null);
+  const [savingUrl, setSavingUrl] = useState(false);
 
   const filtered = downloads.filter((d) => {
     if (query.trim() && !d.file_name.toLowerCase().includes(query.toLowerCase())) {
@@ -216,6 +224,12 @@ export const DownloadsPage: React.FC<DownloadsPageProps> = ({
                             Bonded Tunnel
                           </span>
                         )}
+                        {(item.mirror_urls?.length ?? 0) > 0 && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-electric-500/15 text-electric-600 dark:text-electric-300 border border-electric-400/30">
+                            <Link2 className="w-3 h-3" />
+                            {1 + (item.mirror_urls?.length ?? 0)} Bonded Links
+                          </span>
+                        )}
                         {item.checksum_verified === true && (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-400/30">
                             <ShieldCheck className="w-3 h-3" />
@@ -338,6 +352,33 @@ export const DownloadsPage: React.FC<DownloadsPageProps> = ({
 
                     {item.status !== "Completed" && (
                       <button
+                        onClick={() => {
+                          if (editingUrlId === item.id) {
+                            setEditingUrlId(null);
+                            setUrlError(null);
+                          } else {
+                            setEditingUrlId(item.id);
+                            setNewUrlInput("");
+                            setUrlError(null);
+                          }
+                        }}
+                        className={clsx(
+                          "inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-colors",
+                          item.error_message?.includes("403") || item.error_message?.includes("401")
+                            ? "bg-electric-500 text-white border-electric-400 shadow-glow-blue animate-pulse"
+                            : editingUrlId === item.id
+                            ? "bg-electric-500/20 text-electric-500 dark:text-electric-300 border-electric-400/40"
+                            : "glass-card text-electric-600 dark:text-electric-300 border-electric-400/30 hover:bg-electric-500/15"
+                        )}
+                        title="Paste a fresh link (for Wi-Fi resume) or a second link generated on Wi-Fi to bond Wi-Fi + Ethernet simultaneously"
+                      >
+                        <Link2 className="w-3.5 h-3.5" />
+                        Refresh / Add Wi-Fi Link
+                      </button>
+                    )}
+
+                    {item.status !== "Completed" && (
+                      <button
                         onClick={() => onOpenFolder(item.id)}
                         className="p-1.5 rounded-xl glass-card text-slate-600 dark:text-slate-300 hover:text-electric-400"
                         title="Open Destination Folder"
@@ -425,6 +466,70 @@ export const DownloadsPage: React.FC<DownloadsPageProps> = ({
                     </span>
                   )}
                 </div>
+
+                {/* Inline Refresh / Add Wi-Fi Mirror Link Bar */}
+                {(editingUrlId === item.id ||
+                  item.error_message?.includes("403") ||
+                  item.error_message?.includes("401")) &&
+                  item.status !== "Completed" && (
+                    <div className="mt-3 p-3 rounded-xl bg-electric-500/10 border border-electric-400/30 space-y-2">
+                      <p className="text-xs text-slate-700 dark:text-slate-200">
+                        <strong>Use Wi-Fi (or Bond Wi-Fi + USB Tethering Together):</strong> Sites like AnkerGames lock each download URL to the single IP that generated it. Copy a fresh download link in your browser while connected to <strong>Wi-Fi</strong> and paste it below — NetFusion will keep all{" "}
+                        <strong>{formatBytes(item.downloaded_bytes)}</strong> already downloaded and immediately stream on Wi-Fi!
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="url"
+                          value={editingUrlId === item.id ? newUrlInput : ""}
+                          onFocus={() => {
+                            if (editingUrlId !== item.id) {
+                              setEditingUrlId(item.id);
+                              setNewUrlInput("");
+                            }
+                          }}
+                          onChange={(e) => {
+                            if (editingUrlId !== item.id) {
+                              setEditingUrlId(item.id);
+                            }
+                            setNewUrlInput(e.target.value);
+                            setUrlError(null);
+                          }}
+                          placeholder="Paste fresh HTTP/HTTPS download link generated on Wi-Fi..."
+                          className="flex-1 min-w-[240px] px-3 py-1.5 rounded-xl text-xs bg-white dark:bg-navy-950 border border-slate-300/80 dark:border-white/15 text-slate-900 dark:text-white focus:outline-none focus:border-electric-400"
+                        />
+                        <button
+                          disabled={savingUrl}
+                          onClick={async () => {
+                            const trimmed = (editingUrlId === item.id ? newUrlInput : "").trim();
+                            if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+                              setUrlError("Please paste a valid http:// or https:// download URL.");
+                              return;
+                            }
+                            setSavingUrl(true);
+                            setUrlError(null);
+                            try {
+                              await onUpdateUrl(item.id, trimmed);
+                              setEditingUrlId(null);
+                              setNewUrlInput("");
+                            } catch (err: any) {
+                              setUrlError(
+                                typeof err === "string"
+                                  ? err
+                                  : err?.message || "Failed to update download link."
+                              );
+                            } finally {
+                              setSavingUrl(false);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold text-white bg-gradient-to-r from-electric-500 to-indigo-500 hover:brightness-110 shadow-glow-blue disabled:opacity-50"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          {savingUrl ? "Applying..." : "Save & Resume on Wi-Fi"}
+                        </button>
+                      </div>
+                      {urlError && <p className="text-[11px] text-rose-400 font-medium">{urlError}</p>}
+                    </div>
+                  )}
 
                 {/* Expanded Per-Segment Visual Map & Task Speed Limit */}
                 {isExpanded && (

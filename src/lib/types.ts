@@ -151,6 +151,7 @@ export interface ActivePathContribution {
 export interface DownloadItem {
   id: string;
   url: string;
+  mirror_urls?: string[];
   file_name: string;
   save_dir: string;
   target_path: string;

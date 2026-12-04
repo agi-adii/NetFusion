@@ -471,4 +471,144 @@ async fn test_single_connection_capped_server_like_dlproxy_completes_without_abo
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
+#[tokio::test]
+async fn test_refresh_wifi_link_resumes_403_ip_locked_download_preserving_progress() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let payload: Vec<u8> = (0..(2 * 1024 * 1024))
+        .map(|i| ((i * 53 + 29) % 256) as u8)
+        .collect();
+    let mut sha = Sha256::new();
+    sha.update(&payload);
+    let expected_sha256 = hex::encode(sha.finalize());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let payload_srv = Arc::new(payload.clone());
+    let link1_blocked = Arc::new(AtomicBool::new(false));
+    let link1_blocked_srv = link1_blocked.clone();
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let data = payload_srv.clone();
+            let blocked = link1_blocked_srv.clone();
+            tokio::spawn(async move {
+                let mut req_buf = vec![0u8; 4096];
+                let n = stream.read(&mut req_buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                if first_line.contains("/token_eth/") && blocked.load(Ordering::SeqCst) {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
+
+                let total = data.len();
+                let mut range_opt: Option<(usize, usize)> = None;
+                for line in req_str.lines() {
+                    if line.to_ascii_lowercase().starts_with("range: bytes=") {
+                        let spec = line[13..].trim();
+                        if let Some((s, e)) = spec.split_once('-') {
+                            let start = s.parse::<usize>().unwrap_or(0);
+                            let end = if e.is_empty() {
+                                total - 1
+                            } else {
+                                e.parse::<usize>().unwrap_or(total - 1).min(total - 1)
+                            };
+                            if start <= end && start < total {
+                                range_opt = Some((start, end));
+                            }
+                        }
+                    }
+                }
+
+                if let Some((start, end)) = range_opt {
+                    let len = end - start + 1;
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {len}\r\nContent-Range: bytes {start}-{end}/{total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    for chunk in data[start..=end].chunks(32 * 1024) {
+                        if stream.write_all(chunk).await.is_err() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(12)).await;
+                    }
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let temp_dir = std::env::temp_dir().join(format!("netfusion_wifi_link_{}", uuid::Uuid::new_v4()));
+    let db = Arc::new(Database::open(temp_dir.join("dl.db")).unwrap());
+    let logger = AppLogger::new(db.clone());
+    let bonding = BondingTunnelClient::new(db.clone(), logger.clone());
+    let monitor = NetworkMonitor::new(db.clone(), logger.clone(), bonding.clone());
+    let engine = DownloadEngine::new(db.clone(), logger.clone(), monitor.clone(), bonding.clone());
+
+    let url_eth = format!("http://127.0.0.1:{port}/token_eth/Grand-Theft-Auto.zip");
+    let url_wifi = format!("http://127.0.0.1:{port}/token_wifi/Grand-Theft-Auto.zip");
+
+    let added = engine
+        .add_download(AddDownloadRequest {
+            url: url_eth,
+            file_name: Some("Grand-Theft-Auto.zip".into()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            priority: DownloadPriority::Critical,
+            max_segments: Some(4),
+            speed_limit_bps: None,
+            scheduled_at_ms: None,
+            expected_checksum: Some(expected_sha256.clone()),
+            checksum_algorithm: Some("SHA256".into()),
+            start_immediately: true,
+        })
+        .await
+        .unwrap();
+
+    // Let partial progress accumulate, then pause & simulate switching from Ethernet IP to Wi-Fi IP (403 on url_eth!)
+    tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+    engine.pause_download(&added.id).await.unwrap();
+    let saved_before = engine
+        .list_downloads()
+        .await
+        .into_iter()
+        .find(|d| d.id == added.id)
+        .unwrap()
+        .downloaded_bytes;
+    assert!(saved_before > 0, "Expected partial bytes saved before IP switch");
+
+    link1_blocked.store(true, Ordering::SeqCst);
+
+    // Attach fresh Wi-Fi URL via update_download_url and verify it resumes from saved_before to 100%!
+    let refreshed = engine
+        .update_download_url(&added.id, &url_wifi, true)
+        .await
+        .unwrap();
+    assert_eq!(refreshed.mirror_urls.len(), 1);
+
+    let mut final_item = None;
+    for _ in 0..150 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let list = engine.list_downloads().await;
+        if let Some(it) = list.into_iter().find(|d| d.id == added.id) {
+            if it.status == DownloadStatus::Completed || it.status == DownloadStatus::Failed {
+                final_item = Some(it);
+                break;
+            }
+        }
+    }
+
+    let completed = final_item.expect("Refreshed Wi-Fi download must complete");
+    assert_eq!(completed.status, DownloadStatus::Completed, "Err: {:?}", completed.error_message);
+    assert_eq!(completed.checksum_verified, Some(true));
+    assert_eq!(std::fs::read(&completed.target_path).unwrap(), payload);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
 

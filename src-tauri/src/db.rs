@@ -75,7 +75,8 @@ impl Database {
                 created_at_ms INTEGER NOT NULL,
                 completed_at_ms INTEGER,
                 elapsed_ms INTEGER NOT NULL DEFAULT 0,
-                used_bonding_tunnel INTEGER NOT NULL DEFAULT 0
+                used_bonding_tunnel INTEGER NOT NULL DEFAULT 0,
+                mirror_urls_json TEXT NOT NULL DEFAULT '[]'
             );
 
             CREATE TABLE IF NOT EXISTS download_segments (
@@ -123,9 +124,13 @@ impl Database {
         )
         .map_err(|e| format!("SQLite schema init error: {e}"))?;
 
-        // Seamless schema migration for existing databases created prior to elapsed_ms tracking
+        // Seamless schema migration for existing databases
         let _ = conn.execute(
             "ALTER TABLE downloads ADD COLUMN elapsed_ms INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE downloads ADD COLUMN mirror_urls_json TEXT NOT NULL DEFAULT '[]'",
             [],
         );
 
@@ -452,19 +457,21 @@ impl Database {
     pub fn save_download(&self, item: &DownloadItem) {
         if let Ok(conn) = self.conn.lock() {
             let verified_int: Option<i64> = item.checksum_verified.map(|b| if b { 1 } else { 0 });
+            let mirrors_json =
+                serde_json::to_string(&item.mirror_urls).unwrap_or_else(|_| "[]".into());
             let _ = conn.execute(
                 "INSERT OR REPLACE INTO downloads (
                     id, url, file_name, save_dir, target_path, total_bytes, downloaded_bytes,
                     status, priority, supports_range, avg_speed_bps, speed_limit_bps,
                     scheduled_at_ms, expected_checksum, checksum_algorithm, computed_checksum,
                     checksum_verified, error_message, retry_count, max_retries,
-                    created_at_ms, completed_at_ms, elapsed_ms, used_bonding_tunnel
+                    created_at_ms, completed_at_ms, elapsed_ms, used_bonding_tunnel, mirror_urls_json
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                     ?8, ?9, ?10, ?11, ?12,
                     ?13, ?14, ?15, ?16,
                     ?17, ?18, ?19, ?20,
-                    ?21, ?22, ?23, ?24
+                    ?21, ?22, ?23, ?24, ?25
                 )",
                 params![
                     item.id,
@@ -491,6 +498,7 @@ impl Database {
                     item.completed_at_ms.map(|v| v as i64),
                     item.elapsed_ms as i64,
                     if item.used_bonding_tunnel { 1 } else { 0 },
+                    mirrors_json,
                 ],
             );
 
@@ -568,7 +576,7 @@ impl Database {
                     status, priority, supports_range, avg_speed_bps, speed_limit_bps,
                     scheduled_at_ms, expected_checksum, checksum_algorithm, computed_checksum,
                     checksum_verified, error_message, retry_count, max_retries,
-                    created_at_ms, completed_at_ms, used_bonding_tunnel, elapsed_ms
+                    created_at_ms, completed_at_ms, used_bonding_tunnel, elapsed_ms, mirror_urls_json
              FROM downloads ORDER BY created_at_ms DESC",
         ) {
             if let Ok(rows) = stmt.query_map([], |r| {
@@ -595,9 +603,13 @@ impl Database {
                         }
                     }
                 }
+                let mirrors_raw: String = r.get::<_, Option<String>>(24)?.unwrap_or_default();
+                let mirror_urls: Vec<String> =
+                    serde_json::from_str(&mirrors_raw).unwrap_or_default();
                 Ok(DownloadItem {
                     id: id.clone(),
                     url: r.get(1)?,
+                    mirror_urls,
                     file_name: r.get(2)?,
                     save_dir: r.get(3)?,
                     target_path: r.get(4)?,

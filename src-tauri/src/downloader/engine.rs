@@ -72,6 +72,9 @@ struct TransferCoordination {
     concurrency_capped: AtomicBool,
     logged_cap_notice: AtomicBool,
     first_stream_ready: Notify,
+    candidate_urls: Vec<String>,
+    route_preferred_url: StdMutex<HashMap<String, String>>,
+    route_rejected_urls: StdMutex<HashMap<String, HashSet<String>>>,
     banned_route_ids: StdMutex<HashSet<String>>,
     verified_route_id: StdMutex<Option<String>>,
 }
@@ -358,7 +361,52 @@ impl DownloadEngine {
             .map(|n| sanitize_windows_filename(&n))
             .unwrap_or_else(|| extract_filename(&parsed, None));
 
-        let (final_name, target_path) = unique_destination_path(&save_dir_path, &raw_name);
+        let cached_meta = {
+            let cache = self.probe_cache.lock().await;
+            cache
+                .get(parsed.as_str())
+                .filter(|c| c.probed_at.elapsed() < Duration::from_secs(60))
+                .cloned()
+        };
+
+        let candidate_name = req
+            .file_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .map(|n| sanitize_windows_filename(&n))
+            .or_else(|| {
+                cached_meta
+                    .as_ref()
+                    .map(|c| sanitize_windows_filename(&c.result.suggested_file_name))
+            })
+            .unwrap_or_else(|| raw_name.clone());
+
+        // Smart Multi-Link & Resume Auto-Attach:
+        // If an incomplete download with the exact same filename already exists (e.g. user generated a fresh
+        // Wi-Fi link for a 28 GB paused/403 download, or a second link to bond Wi-Fi + Ethernet simultaneously),
+        // attach the new URL directly to that existing download instead of restarting from 0 bytes!
+        let existing_match_id = {
+            let items = self.items.lock().await;
+            items
+                .iter()
+                .find(|d| {
+                    !matches!(
+                        d.status,
+                        DownloadStatus::Completed | DownloadStatus::Cancelled
+                    ) && (d.file_name.eq_ignore_ascii_case(&candidate_name)
+                        || d.file_name.eq_ignore_ascii_case(&raw_name))
+                        && d.url != parsed.as_str()
+                })
+                .map(|d| d.id.clone())
+        };
+
+        if let Some(existing_id) = existing_match_id {
+            return self
+                .update_download_url(&existing_id, parsed.as_str(), req.start_immediately)
+                .await;
+        }
+
+        let (final_name, target_path) = unique_destination_path(&save_dir_path, &candidate_name);
         let now = now_ms();
 
         let initial_status = if let Some(sched) = req.scheduled_at_ms {
@@ -378,14 +426,6 @@ impl DownloadEngine {
             .unwrap_or(settings.default_segments_per_download)
             .clamp(1, 32);
 
-        let cached_meta = {
-            let cache = self.probe_cache.lock().await;
-            cache
-                .get(parsed.as_str())
-                .filter(|c| c.probed_at.elapsed() < Duration::from_secs(60))
-                .cloned()
-        };
-
         let item_id = uuid::Uuid::new_v4().to_string();
         if let Ok(mut map) = self.desired_segments.lock() {
             map.insert(item_id.clone(), seg_count);
@@ -394,6 +434,7 @@ impl DownloadEngine {
         let item = DownloadItem {
             id: item_id,
             url: parsed.to_string(),
+            mirror_urls: Vec::new(),
             file_name: final_name.clone(),
             save_dir: save_dir_str,
             target_path: target_path.to_string_lossy().to_string(),
@@ -542,6 +583,75 @@ impl DownloadEngine {
         self.emit_downloads_updated().await;
         self.clone().tick_queue().await;
         Ok(())
+    }
+
+    /// Updates or attaches an additional signed/mirror URL (e.g. a Wi-Fi link alongside a USB Tethering link,
+    /// or a refreshed signed token for an existing partial `.nfdl` download) without losing any downloaded bytes!
+    pub async fn update_download_url(
+        self: &Arc<Self>,
+        download_id: &str,
+        new_url: &str,
+        resume_now: bool,
+    ) -> Result<DownloadItem, String> {
+        let parsed = validate_download_url(new_url)?;
+        let new_url_str = parsed.to_string();
+
+        let was_running = self.controls.lock().await.contains_key(download_id);
+        if was_running {
+            let _ = self.pause_download(download_id).await;
+        }
+
+        let updated_item = {
+            let mut items = self.items.lock().await;
+            let item = items
+                .iter_mut()
+                .find(|d| d.id == download_id)
+                .ok_or_else(|| "Download not found".to_string())?;
+
+            let old_primary = item.url.clone();
+            if old_primary != new_url_str && !old_primary.is_empty() {
+                if !item.mirror_urls.contains(&old_primary) {
+                    item.mirror_urls.insert(0, old_primary);
+                }
+            }
+            item.mirror_urls.retain(|u| u != &new_url_str);
+            if item.mirror_urls.len() > 8 {
+                item.mirror_urls.truncate(8);
+            }
+            item.url = new_url_str.clone();
+            item.error_message = None;
+            item.retry_count = 0;
+
+            if (resume_now || was_running) && item.status != DownloadStatus::Completed {
+                item.status = DownloadStatus::Queued;
+                item.scheduled_at_ms = None;
+                for seg in &mut item.segments {
+                    if seg.status != "Completed" {
+                        seg.status = "Pending".to_string();
+                    }
+                }
+            }
+
+            self.db.save_download(item);
+            item.clone()
+        };
+
+        self.logger.success(
+            "DOWNLOAD",
+            format!(
+                "Attached refreshed/mirror link for '{}' ({} total link(s)) — continuing from {} bytes",
+                updated_item.file_name,
+                1 + updated_item.mirror_urls.len(),
+                updated_item.downloaded_bytes
+            ),
+        );
+        self.emit_downloads_updated().await;
+
+        if updated_item.status == DownloadStatus::Queued {
+            self.clone().tick_queue().await;
+        }
+
+        Ok(updated_item)
     }
 
     pub async fn retry_download(self: &Arc<Self>, download_id: &str) -> Result<(), String> {
@@ -887,7 +997,11 @@ impl DownloadEngine {
                         if let Some(item) = items.iter_mut().find(|d| d.id == download_id) {
                             item.speed_bps = 0;
                             item.active_paths.clear();
-                            if settings.auto_retry_downloads && item.retry_count < item.max_retries
+                            let is_auth_blocked =
+                                err_msg.contains("HTTP 403") || err_msg.contains("HTTP 401");
+                            if !is_auth_blocked
+                                && settings.auto_retry_downloads
+                                && item.retry_count < item.max_retries
                             {
                                 item.retry_count += 1;
                                 item.status = DownloadStatus::Queued;
@@ -941,6 +1055,7 @@ impl DownloadEngine {
             mut existing_segments,
             existing_downloaded,
             mut base_elapsed_ms,
+            mirror_urls,
         ) = {
             let items = self.items.lock().await;
             let item = items
@@ -953,8 +1068,16 @@ impl DownloadEngine {
                 item.segments.clone(),
                 item.downloaded_bytes,
                 item.elapsed_ms,
+                item.mirror_urls.clone(),
             )
         };
+
+        let mut candidate_urls = vec![url.to_string()];
+        for m in mirror_urls {
+            if !m.trim().is_empty() && !candidate_urls.contains(&m) {
+                candidate_urls.push(m);
+            }
+        }
 
         let settings = self.db.get_settings();
         let part_path = PathBuf::from(format!("{target_path}.nfdl"));
@@ -998,12 +1121,25 @@ impl DownloadEngine {
             }
         }
 
-        // Filter out interfaces that returned HTTP 401/403 during probing (IP-bound download tokens!)
-        let mut usable_routes: Vec<PathRoute> = routes
-            .iter()
-            .filter(|r| !rejected_route_ids.contains(&r.interface_id))
-            .cloned()
-            .collect();
+        // Only pre-filter interfaces during single-URL downloads; when multiple mirror/IP links exist,
+        // keep ALL active interfaces (e.g. Wi-Fi + Ethernet) so each interface binds to its matching link!
+        let mut initial_route_rejected: HashMap<String, HashSet<String>> = HashMap::new();
+        for bad_if in &rejected_route_ids {
+            initial_route_rejected
+                .entry(bad_if.clone())
+                .or_default()
+                .insert(url.to_string());
+        }
+
+        let mut usable_routes: Vec<PathRoute> = if candidate_urls.len() == 1 {
+            routes
+                .iter()
+                .filter(|r| !rejected_route_ids.contains(&r.interface_id))
+                .cloned()
+                .collect()
+        } else {
+            routes.clone()
+        };
         if usable_routes.is_empty() {
             usable_routes = routes.clone();
         } else if usable_routes.len() < routes.len() {
@@ -1187,6 +1323,16 @@ impl DownloadEngine {
             1
         };
 
+        let mut initial_preferred_url: HashMap<String, String> = HashMap::new();
+        if let Some(ref vid) = verified_route_id {
+            initial_preferred_url.insert(vid.clone(), url.to_string());
+        }
+        let initial_banned = if candidate_urls.len() == 1 && verified_route_id.is_some() {
+            rejected_route_ids
+        } else {
+            HashSet::new()
+        };
+
         let coord = Arc::new(TransferCoordination {
             alive_workers: AtomicUsize::new(worker_count),
             active_streaming_workers: AtomicUsize::new(0),
@@ -1194,18 +1340,24 @@ impl DownloadEngine {
             concurrency_capped: AtomicBool::new(false),
             logged_cap_notice: AtomicBool::new(false),
             first_stream_ready: Notify::new(),
-            banned_route_ids: StdMutex::new(rejected_route_ids),
+            candidate_urls,
+            route_preferred_url: StdMutex::new(initial_preferred_url),
+            route_rejected_urls: StdMutex::new(initial_route_rejected),
+            banned_route_ids: StdMutex::new(initial_banned),
             verified_route_id: StdMutex::new(verified_route_id.clone()),
         });
 
         let mut workers = JoinSet::new();
         for w_idx in 0..worker_count {
-            // Worker #0 always starts on the probe-verified route (if any) so IP-locked / k=1 links succeed immediately!
+            // Guarantee every enabled connected interface (e.g. BOTH Ethernet and Wi-Fi!) gets dedicated
+            // active workers first before cycling through the weighted ring!
             let route = if w_idx == 0 {
                 verified_route_id
                     .as_ref()
                     .and_then(|vid| usable_routes.iter().find(|r| &r.interface_id == vid).cloned())
-                    .unwrap_or_else(|| weighted_routes[0].clone())
+                    .unwrap_or_else(|| usable_routes[0].clone())
+            } else if w_idx < usable_routes.len() {
+                usable_routes[w_idx].clone()
             } else {
                 weighted_routes[w_idx % weighted_routes.len()].clone()
             };
@@ -1689,6 +1841,38 @@ async fn worker_loop(
                 return Ok(());
             }
 
+            let Some(active_url) = pick_url_for_route(&current_route.interface_id, &coord, &url)
+            else {
+                // All candidate URLs returned 401/403 on current_route!
+                coord
+                    .banned_route_ids
+                    .lock()
+                    .unwrap()
+                    .insert(current_route.interface_id.clone());
+                if let Some(next_r) =
+                    select_non_banned_route(&fallback_routes, &coord, worker_idx + attempt)
+                {
+                    if next_r.interface_id != current_route.interface_id {
+                        current_route = next_r;
+                        *seg.assigned_if_id.lock().unwrap() =
+                            Some(current_route.interface_id.clone());
+                        *seg.assigned_if_name.lock().unwrap() =
+                            Some(current_route.interface_name.clone());
+                        continue;
+                    }
+                }
+                if coord.active_streaming_workers.load(Ordering::SeqCst) > 0 {
+                    *seg.status.lock().unwrap() = "Pending".into();
+                    seg.speed_bps.store(0, Ordering::Relaxed);
+                    return Ok(());
+                }
+                *seg.status.lock().unwrap() = "Pending".into();
+                return Err(format!(
+                    "HTTP 403 Forbidden on {} — Signed download link is locked to your previous IP or expired. Click 'Refresh / Add Wi-Fi Link' and paste a fresh link to continue from saved progress.",
+                    current_route.interface_name
+                ));
+            };
+
             let res = download_single_segment(
                 &current_route,
                 &seg,
@@ -1696,7 +1880,7 @@ async fn worker_loop(
                 &path_bytes,
                 &ctrl,
                 &coord,
-                &url,
+                &active_url,
                 &part_path,
                 is_range_mode,
                 &db,
@@ -1705,6 +1889,11 @@ async fn worker_loop(
 
             match res {
                 Ok(()) => {
+                    coord
+                        .route_preferred_url
+                        .lock()
+                        .unwrap()
+                        .insert(current_route.interface_id.clone(), active_url);
                     *seg.status.lock().unwrap() = "Completed".into();
                     seg.speed_bps.store(0, Ordering::Relaxed);
                     break;
@@ -1723,12 +1912,20 @@ async fn worker_loop(
                         || e.contains("HTTP 403")
                         || e.contains("Network request failed");
 
-                    // Case 1: Secondary interface rejected with 401/403 while another interface works (IP-locked URL token!)
-                    if is_auth_or_ip_reject && fallback_routes.len() > 1 {
-                        let verified = coord.verified_route_id.lock().unwrap().clone();
-                        if verified.is_some()
-                            && verified.as_deref() != Some(current_route.interface_id.as_str())
+                    // Record URL-level 401/403 rejection on this interface and immediately try any alternate mirror URL!
+                    if is_auth_or_ip_reject {
                         {
+                            let mut rej = coord.route_rejected_urls.lock().unwrap();
+                            rej.entry(current_route.interface_id.clone())
+                                .or_default()
+                                .insert(active_url.clone());
+                        }
+                        if pick_url_for_route(&current_route.interface_id, &coord, &url).is_some() {
+                            continue;
+                        }
+
+                        // No more candidate URLs work on current_route: switch to another interface if available!
+                        if fallback_routes.len() > 1 {
                             let newly_banned = coord
                                 .banned_route_ids
                                 .lock()
@@ -1738,7 +1935,8 @@ async fn worker_loop(
                                 logger.info(
                                     "DOWNLOAD",
                                     format!(
-                                        "Interface '{}' rejected by server (IP-locked token) — switching to authorized interface",
+                                        "Interface '{}' rejected by server (IP-locked token) — add a link generated on '{}' via 'Refresh / Add Wi-Fi Link' to bond both networks simultaneously",
+                                        current_route.interface_name,
                                         current_route.interface_name
                                     ),
                                 );
@@ -1746,13 +1944,22 @@ async fn worker_loop(
                             if let Some(next_r) =
                                 select_non_banned_route(&fallback_routes, &coord, worker_idx)
                             {
-                                current_route = next_r;
-                                *seg.assigned_if_id.lock().unwrap() =
-                                    Some(current_route.interface_id.clone());
-                                *seg.assigned_if_name.lock().unwrap() =
-                                    Some(current_route.interface_name.clone());
-                                continue;
+                                if next_r.interface_id != current_route.interface_id {
+                                    current_route = next_r;
+                                    *seg.assigned_if_id.lock().unwrap() =
+                                        Some(current_route.interface_id.clone());
+                                    *seg.assigned_if_name.lock().unwrap() =
+                                        Some(current_route.interface_name.clone());
+                                    continue;
+                                }
                             }
+                        } else {
+                            // Only 1 interface is connected and all URLs returned 401/403 on it — fail fast with clear guidance!
+                            *seg.status.lock().unwrap() = "Pending".into();
+                            return Err(format!(
+                                "HTTP 403 Forbidden on {} — Signed download link is locked to your previous IP or expired. Click 'Refresh / Add Wi-Fi Link' and paste a fresh link to continue from saved progress.",
+                                current_route.interface_name
+                            ));
                         }
                     }
 
@@ -1817,6 +2024,38 @@ async fn worker_loop(
     }
 }
 
+fn pick_url_for_route(
+    route_id: &str,
+    coord: &TransferCoordination,
+    fallback_url: &str,
+) -> Option<String> {
+    let rejected = coord
+        .route_rejected_urls
+        .lock()
+        .unwrap()
+        .get(route_id)
+        .cloned()
+        .unwrap_or_default();
+
+    if let Some(pref) = coord.route_preferred_url.lock().unwrap().get(route_id) {
+        if !rejected.contains(pref) {
+            return Some(pref.clone());
+        }
+    }
+
+    for cand in &coord.candidate_urls {
+        if !rejected.contains(cand) {
+            return Some(cand.clone());
+        }
+    }
+
+    if coord.candidate_urls.is_empty() && !rejected.contains(fallback_url) {
+        return Some(fallback_url.to_string());
+    }
+
+    None
+}
+
 fn select_non_banned_route(
     routes: &[PathRoute],
     coord: &TransferCoordination,
@@ -1831,13 +2070,7 @@ fn select_non_banned_route(
         .filter(|r| !banned.contains(&r.interface_id))
         .collect();
     if eligible.is_empty() {
-        drop(banned);
-        if let Some(ref vid) = *coord.verified_route_id.lock().unwrap() {
-            if let Some(r) = routes.iter().find(|r| &r.interface_id == vid) {
-                return Some(r.clone());
-            }
-        }
-        return Some(routes[seed % routes.len()].clone());
+        return None;
     }
     Some(eligible[seed % eligible.len()].clone())
 }
