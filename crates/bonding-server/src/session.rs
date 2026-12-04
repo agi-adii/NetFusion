@@ -19,7 +19,7 @@ struct SubflowEntry {
 
 struct UpstreamRelay {
     reassembler: StreamReassembler,
-    outbound_tx: mpsc::Sender<Vec<u8>>,
+    outbound_tx: mpsc::UnboundedSender<Vec<u8>>,
 }
 
 struct SpeedTestUploadState {
@@ -241,7 +241,9 @@ impl BondingSession {
                     }
                 }
                 if let Some((tx, ordered)) = ready_bytes {
-                    let _ = tx.send(ordered).await;
+                    if tx.send(ordered).is_err() {
+                        completed = true;
+                    }
                 }
                 if completed {
                     self.streams.lock().await.remove(&stream_id);
@@ -367,7 +369,7 @@ impl BondingSession {
 
         let _ = outbound.set_nodelay(true);
         let (mut out_read, mut out_write) = outbound.into_split();
-        let (up_tx, mut up_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (up_tx, mut up_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
         self.streams.lock().await.insert(
             stream_id,

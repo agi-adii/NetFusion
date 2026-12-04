@@ -33,7 +33,7 @@ struct ClientSubflow {
 
 struct RelayedStream {
     reassembler: StreamReassembler,
-    down_tx: mpsc::Sender<Vec<u8>>,
+    down_tx: mpsc::UnboundedSender<Vec<u8>>,
 }
 
 pub struct BondingTunnelClient {
@@ -270,6 +270,23 @@ impl BondingTunnelClient {
         self.enabled.load(Ordering::Relaxed)
             && *self.status.lock().unwrap() == TunnelStatus::Connected
             && !self.active_subflow_ids.lock().unwrap().is_empty()
+    }
+
+    /// Returns `true` only when connected to a genuine non-loopback remote Bonding Server (e.g. VPS).
+    /// When connected to the built-in local `127.0.0.1:9443` daemon, direct `IP_UNICAST_IF` per-NIC
+    /// sockets are used for data transfers so multi-NIC hardware bandwidth is genuinely combined.
+    pub fn is_remote_tunnel_connected(&self) -> bool {
+        if !self.is_tunnel_connected() {
+            return false;
+        }
+        let ep = self.endpoint.lock().unwrap().clone();
+        let host = ep.rsplit_once(':').map(|(h, _)| h).unwrap_or(&ep).trim();
+        !host.is_empty()
+            && !host.eq_ignore_ascii_case("localhost")
+            && !host.starts_with("127.")
+            && host != "::1"
+            && host != "[::1]"
+            && host != "0.0.0.0"
     }
 
     pub fn local_socks_port(&self) -> Option<u16> {
@@ -769,7 +786,9 @@ impl BondingTunnelClient {
                     }
                 }
                 if let Some((tx, ordered)) = deliver {
-                    let _ = tx.send(ordered).await;
+                    if tx.send(ordered).is_err() {
+                        done = true;
+                    }
                 }
                 if done {
                     self.streams.lock().await.remove(&stream_id);
@@ -844,9 +863,9 @@ impl BondingTunnelClient {
         client.read_exact(&mut port_buf).await?;
         let port = u16::from_be_bytes(port_buf);
 
-        // If the remote Encrypted Multipath Bonding Server is not connected, route directly via
+        // If no remote VPS Bonding Server is connected, route directly via
         // weighted IP_UNICAST_IF interface selection across all enabled Windows NICs!
-        if !self.is_tunnel_connected() {
+        if !self.is_remote_tunnel_connected() {
             match self.connect_direct_multipath(&host, port).await {
                 Ok(mut upstream) => {
                     client
@@ -871,7 +890,7 @@ impl BondingTunnelClient {
 
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let (ack_tx, ack_rx) = oneshot::channel();
-        let (down_tx, mut down_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (down_tx, mut down_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
         self.pending_opens.lock().await.insert(stream_id, ack_tx);
         self.streams.lock().await.insert(
@@ -950,9 +969,16 @@ impl BondingTunnelClient {
             }
         };
 
+        let client_close = self.clone();
         let down_fut = async move {
             while let Some(chunk) = down_rx.recv().await {
                 if c_write.write_all(&chunk).await.is_err() {
+                    let _ = client_close
+                        .send_multipath_frame(BondingFrame::StreamClose {
+                            stream_id,
+                            reason: "Client closed stream".into(),
+                        })
+                        .await;
                     break;
                 }
             }
@@ -998,11 +1024,11 @@ impl BondingTunnelClient {
             return Ok(());
         };
 
-        // If encrypted multipath VPS tunnel is connected, relay through bonded tunnel!
-        if self.is_tunnel_connected() {
+        // If encrypted multipath remote VPS tunnel is connected, relay through bonded tunnel!
+        if self.is_remote_tunnel_connected() {
             let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
             let (ack_tx, ack_rx) = oneshot::channel();
-            let (down_tx, mut down_rx) = mpsc::channel::<Vec<u8>>(256);
+            let (down_tx, mut down_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
             self.pending_opens.lock().await.insert(stream_id, ack_tx);
             self.streams.lock().await.insert(
@@ -1076,9 +1102,16 @@ impl BondingTunnelClient {
                             }
                         }
                     };
+                    let client_close = self.clone();
                     let down_fut = async move {
                         while let Some(chunk) = down_rx.recv().await {
                             if c_write.write_all(&chunk).await.is_err() {
+                                let _ = client_close
+                                    .send_multipath_frame(BondingFrame::StreamClose {
+                                        stream_id,
+                                        reason: "Client closed HTTP stream".into(),
+                                    })
+                                    .await;
                                 break;
                             }
                         }
@@ -1161,7 +1194,7 @@ impl BondingTunnelClient {
 
         // 1. Download burst across all active subflows
         let down_stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
-        let (down_tx, mut down_rx) = mpsc::channel::<Vec<u8>>(512);
+        let (down_tx, mut down_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         self.streams.lock().await.insert(
             down_stream_id,
             RelayedStream {

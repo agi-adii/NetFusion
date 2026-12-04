@@ -117,7 +117,7 @@ impl SpeedTestEngine {
                     .map(|n| n.name.as_str())
                     .collect::<Vec<_>>()
                     .join(" + ");
-                let mode = if self.bonding_client.is_tunnel_connected() {
+                let mode = if self.bonding_client.is_remote_tunnel_connected() {
                     "Bonded Tunnel"
                 } else {
                     "Aggregate Multi-Path"
@@ -188,7 +188,8 @@ impl SpeedTestEngine {
         let packet_loss_pct = (lost_probes as f64 / total_probes as f64) * 100.0;
 
         // Build HTTP clients for test streams
-        let use_tunnel = interface_id.is_none() && self.bonding_client.is_tunnel_connected();
+        let use_tunnel =
+            interface_id.is_none() && self.bonding_client.is_remote_tunnel_connected();
         let clients: Vec<reqwest::Client> = if use_tunnel {
             let port = self.bonding_client.local_socks_port();
             vec![build_http_client(port)?]

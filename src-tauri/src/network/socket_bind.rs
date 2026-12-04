@@ -108,7 +108,7 @@ pub async fn probe_interface_rtt_ms(local_ipv4: Ipv4Addr, if_index: u32) -> Opti
     for target in targets {
         let start = Instant::now();
         if let Ok(stream) =
-            connect_tcp_on_interface(target, local_ipv4, if_index, Duration::from_millis(1200))
+            connect_tcp_on_interface(target, local_ipv4, if_index, Duration::from_millis(2000))
                 .await
         {
             let elapsed = start.elapsed().as_secs_f64() * 1000.0;

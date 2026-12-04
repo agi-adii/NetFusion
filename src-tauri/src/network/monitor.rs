@@ -364,9 +364,10 @@ impl NetworkMonitor {
                 InterfaceStatus::Disconnected
             } else if !enabled {
                 InterfaceStatus::Disabled
-            } else if packet_loss_pct >= 30.0
-                || jitter_ms.unwrap_or(0.0) > 85.0
-                || stability_score < 58.0
+            } else if total_probes >= 4
+                && (packet_loss_pct >= 50.0
+                    || jitter_ms.unwrap_or(0.0) > 180.0
+                    || stability_score < 42.0)
             {
                 InterfaceStatus::Unstable
             } else {

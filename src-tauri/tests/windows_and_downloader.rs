@@ -279,4 +279,196 @@ SSID 2 : BackupOfficeWiFi
     assert_eq!(networks[1].signal_pct, 65);
 }
 
+#[tokio::test]
+async fn test_sparse_200gb_file_allocation_and_high_offset_write_is_instant() {
+    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("netfusion_sparse_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let part_path = temp_dir.join("huge_archive_200gb.zip.nfdl");
+    let two_hundred_gib: u64 = 200 * 1024 * 1024 * 1024;
+    let high_offset: u64 = 199 * 1024 * 1024 * 1024;
+
+    let started = std::time::Instant::now();
+    let sparse_supported =
+        netfusion_lib::downloader::engine::prepare_part_file(&part_path, Some(two_hundred_gib))
+            .await
+            .expect("200 GiB sparse part file preparation must succeed");
+
+    assert!(
+        sparse_supported,
+        "Expected Windows NTFS temp directory to support FSCTL_SET_SPARSE"
+    );
+
+    let mut f = tokio::fs::OpenOptions::new()
+        .write(true)
+        .read(true)
+        .open(&part_path)
+        .await
+        .unwrap();
+    f.seek(std::io::SeekFrom::Start(high_offset)).await.unwrap();
+    let sample = vec![0xABu8; 64 * 1024];
+    f.write_all(&sample).await.unwrap();
+    f.flush().await.unwrap();
+    drop(f);
+
+    let elapsed = started.elapsed();
+    println!("200 GiB sparse init + write at 199 GiB completed in {:?}", elapsed);
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "Writing at 199 GiB offset took {:?} — NTFS sparse attribute failed to prevent zero-fill stall!",
+        elapsed
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn test_single_connection_capped_server_like_dlproxy_completes_without_aborting() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Mimics signed file-hoster proxies (e.g. dlproxy.uk with k=1):
+    // - Rejects HEAD requests with 403 Forbidden
+    // - Allows only 1 active data stream at a time; concurrent connections get 429/403
+    let payload: Vec<u8> = (0..(2 * 1024 * 1024))
+        .map(|i| ((i * 37 + 11) % 256) as u8)
+        .collect();
+    let mut sha = Sha256::new();
+    sha.update(&payload);
+    let expected_sha256 = hex::encode(sha.finalize());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let payload_srv = Arc::new(payload.clone());
+    let active_streams = Arc::new(AtomicUsize::new(0));
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let data = payload_srv.clone();
+            let active_ref = active_streams.clone();
+            tokio::spawn(async move {
+                let mut req_buf = vec![0u8; 4096];
+                let n = stream.read(&mut req_buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                if first_line.starts_with("HEAD ") {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
+
+                let total = data.len();
+                let mut range_opt: Option<(usize, usize)> = None;
+                for line in req_str.lines() {
+                    if line.to_ascii_lowercase().starts_with("range: bytes=") {
+                        let spec = line[13..].trim();
+                        if let Some((s, e)) = spec.split_once('-') {
+                            let start = s.parse::<usize>().unwrap_or(0);
+                            let end = if e.is_empty() {
+                                total - 1
+                            } else {
+                                e.parse::<usize>().unwrap_or(total - 1).min(total - 1)
+                            };
+                            if start <= end && start < total {
+                                range_opt = Some((start, end));
+                            }
+                        }
+                    }
+                }
+
+                let is_tiny_probe = matches!(range_opt, Some((0, 0)));
+                if !is_tiny_probe {
+                    let prev = active_ref.fetch_add(1, Ordering::SeqCst);
+                    if prev >= 1 {
+                        active_ref.fetch_sub(1, Ordering::SeqCst);
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                }
+
+                if let Some((start, end)) = range_opt {
+                    let len = end - start + 1;
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {len}\r\nContent-Range: bytes {start}-{end}/{total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    for chunk in data[start..=end].chunks(32 * 1024) {
+                        if stream.write_all(chunk).await.is_err() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(8)).await;
+                    }
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(&data).await;
+                }
+
+                if !is_tiny_probe {
+                    active_ref.fetch_sub(1, Ordering::SeqCst);
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let temp_dir = std::env::temp_dir().join(format!("netfusion_k1_{}", uuid::Uuid::new_v4()));
+    let db = Arc::new(Database::open(temp_dir.join("dl.db")).unwrap());
+    let logger = AppLogger::new(db.clone());
+    let bonding = BondingTunnelClient::new(db.clone(), logger.clone());
+    let monitor = NetworkMonitor::new(db.clone(), logger.clone(), bonding.clone());
+    let engine = DownloadEngine::new(db.clone(), logger.clone(), monitor.clone(), bonding.clone());
+
+    let url = format!("http://127.0.0.1:{port}/download/signed_k1_archive.zip");
+    let added = engine
+        .add_download(AddDownloadRequest {
+            url,
+            file_name: Some("signed_k1_archive.zip".into()),
+            save_dir: Some(temp_dir.to_string_lossy().to_string()),
+            priority: DownloadPriority::Critical,
+            max_segments: Some(8),
+            speed_limit_bps: None,
+            scheduled_at_ms: None,
+            expected_checksum: Some(expected_sha256.clone()),
+            checksum_algorithm: Some("SHA256".into()),
+            start_immediately: true,
+        })
+        .await
+        .unwrap();
+
+    let mut final_item = None;
+    for _ in 0..160 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let list = engine.list_downloads().await;
+        if let Some(it) = list.into_iter().find(|d| d.id == added.id) {
+            if it.status == DownloadStatus::Completed || it.status == DownloadStatus::Failed {
+                final_item = Some(it);
+                break;
+            }
+        }
+    }
+
+    let completed = final_item.expect("k=1 download should finish within timeout");
+    assert_eq!(
+        completed.status,
+        DownloadStatus::Completed,
+        "k=1 capped download failed with: {:?}",
+        completed.error_message
+    );
+    assert_eq!(completed.checksum_verified, Some(true));
+    let disk_bytes = std::fs::read(&completed.target_path).unwrap();
+    assert_eq!(disk_bytes, payload);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
 
