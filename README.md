@@ -44,9 +44,10 @@ Anyone on **Windows 10 or Windows 11 (64-bit)** can download and run **NetFusion
 ### 2. Advanced Multi-Connection Download Manager
 - Parallel byte-range (`206 Partial Content`) segmented downloads distributed across bonded interfaces.
 - **Exact Byte-Offset Pause & Resume**: Stop/pause any download at any moment to immediately flush in-flight chunks to `<target>.nfdl` and checkpoint exact per-segment byte offsets to SQLite; resume seconds or days later from the exact byte where it stopped.
+- **Multi-Link Wi-Fi + Ethernet Signed-URL Bonding (`Refresh / Add Wi-Fi Link`)**: Attach refreshed or multi-network signed links (`mirror_urls`) to any active or paused download so IP-locked download tokens can seamlessly resume over Wi-Fi or bond Wi-Fi + USB Tethering/Ethernet simultaneously without losing progress.
 - **Total Download Time & Live Task Duration Tracking**: Tracks cumulative active transfer duration (`elapsed_ms`) per download task across pause/resume sessions, displaying live task elapsed time while downloading and total time taken upon completion across the Downloads Queue, Dashboard Recent History, system logs, and Windows completion notifications.
-- **Dynamic Work-Stealing**: Fast interfaces split and steal remaining byte ranges (`>= 2 MiB`) from slower straggler segments so a slow network never stalls download completion.
-- In-place `.nfdl` disk allocation (zero double-copy merge overhead on 20 GB+ files) with automatic crash/restart recovery.
+- **Dynamic Work-Stealing & Concurrency Adaptation**: Fast interfaces split and steal remaining byte ranges (`>= 2 MiB`) from slower straggler segments, while connection-capped (`k=1`) servers scale down extra streams gracefully without aborting active transfers.
+- **Instant 200+ GB NTFS Sparse Allocation (`FSCTL_SET_SPARSE`)**: In-place `.nfdl` sparse disk allocation (`< 1 ms` even on 200+ GB archives, zero disk zero-fill freeze, zero double-copy merge overhead) with 512 KiB buffered writes and automatic crash/restart recovery.
 - Priority queue (`Critical`, `High`, `Normal`, `Low`), download scheduling, global & per-task token-bucket speed limits, automatic retries across surviving links, and streaming `SHA-256` / `MD5` checksum verification.
 
 ### 3. Real-Time Network Monitor & Built-In Speed Test
